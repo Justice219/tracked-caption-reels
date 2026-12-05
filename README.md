@@ -41,6 +41,7 @@ sync.py        ->  work/sync.json       where each camera clip starts inside its
 plan.py        ->  REELS                your edit decisions, written as spoken phrases
 edit.py        ->  finished videos/     picture + sound, and a contact sheet per reel
 gaps.py        ->  leftover silences    a check on the pause cutting
+jumps.py       ->  caption jumps        a check that no stack snaps while it is on screen
 ```
 
 `edit.py` per frame: decode the clip upright, apply the light grade, track the speaker (YOLO11-pose), crop to
@@ -88,6 +89,7 @@ cp plan_example.py plan.py                                  # rewrite for your f
 .venv/bin/python edit.py myreel --draft                     # quick look, no matte
 .venv/bin/python edit.py myreel                             # final; check work/myreel_sheet.jpg
 .venv/bin/python gaps.py myreel
+.venv/bin/python jumps.py myreel
 ```
 
 `work/project.json` carries everything specific to a shoot: which clip belongs to which lav recording, how each
@@ -107,7 +109,7 @@ Italic; change `SANS`, `SERIF`, `SMALL` in `edit.py` for others) and music; thos
 | `references/project_example.json` | Example per-shoot configuration |
 | `scripts/edit.py` | The renderer (tracking, word stacks, crops, B-roll, sound) |
 | `scripts/plan_example.py` | Three real plans: an explainer, a short ad with a still cutaway, a lip-sync video |
-| `scripts/sync.py`, `transcribe.py`, `words.py`, `retx.py`, `gaps.py` | Sync, transcripts, word times, pause check |
+| `scripts/sync.py`, `transcribe.py`, `words.py`, `retx.py`, `gaps.py`, `jumps.py` | Sync, transcripts, word times, pause check, caption-jump check |
 | `references/inspiration/` | Links to the three reels the style copies |
 | `index.html` | The GitHub Pages landing page (served from the repository root) |
 | `sfx/` | The 23 sound effects the engine draws from |

@@ -206,10 +206,18 @@ def font(name: str, size: int) -> ImageFont.FreeTypeFont:
 
 @lru_cache(maxsize=4096)
 def text_sprite(text: str, face: str, size: int, fill: tuple, glow: tuple | None = None, shadow: int = 10, shadow_alpha: int = 170) -> np.ndarray:
-    """RGBA text, tightly cropped: solid letters over a soft dark shadow, plus an optional coloured glow behind them."""
+    """RGBA text, tightly cropped: gradient-filled letters over a soft dark shadow, plus an optional coloured glow.
+
+    No letter is one flat colour (owner, 2026-12-04: flat fills "look flat"; matched to a reference reel):
+    - coloured words are the full colour at both ends and almost white through the middle, like a sheen
+    - white words are white with a faint cool grey along the bottom
+    - a glow is two layers: a tight bright rim hugging the letters and a wide soft bloom around them
+    Example: text_sprite("antiques", SANS, 180, (40, 92, 238), (120, 170, 255)) -> royal word with a light-royal bloom.
+    Set project.json "gradient": false to get the old solid fill back.
+    """
     f = font(face, size)
     left, top, right, bottom = f.getbbox(text)
-    pad = shadow * 3 + 8
+    pad = int(shadow * (4.2 if glow else 3)) + 8          # the wide bloom needs more room than the shadow alone
     size_px = (right - left + 2 * pad, bottom - top + 2 * pad)
     dark = Image.new("L", size_px, 0)
     ImageDraw.Draw(dark).text((pad - left, pad - top + shadow // 3), text, font=f, fill=shadow_alpha, stroke_width=2, stroke_fill=shadow_alpha)
@@ -218,10 +226,31 @@ def text_sprite(text: str, face: str, size: int, fill: tuple, glow: tuple | None
     if glow:
         halo = Image.new("L", size_px, 0)
         ImageDraw.Draw(halo).text((pad - left, pad - top), text, font=f, fill=200, stroke_width=3, stroke_fill=200)
-        tint = Image.new("RGBA", size_px, (*glow, 0))
-        tint.putalpha(halo.filter(ImageFilter.GaussianBlur(shadow * 1.3)).point(lambda v: int(v * 0.75)))
-        base.alpha_composite(tint)
-    ImageDraw.Draw(base).text((pad - left, pad - top), text, font=f, fill=(*fill, 255))
+        for radius, strength in ((shadow * 2.6, 0.55), (shadow * 0.9, 0.80)):      # wide bloom first, then the tight rim
+            tint = Image.new("RGBA", size_px, (*glow, 0))
+            tint.putalpha(halo.filter(ImageFilter.GaussianBlur(radius)).point(lambda v, s=strength: int(min(v * s * 1.25, 255))))
+            base.alpha_composite(tint)
+    mask = Image.new("L", size_px, 0)
+    ImageDraw.Draw(mask).text((pad - left, pad - top), text, font=f, fill=255)
+    if not _PROJECT.get("gradient", True):
+        base.alpha_composite(Image.merge("RGBA", (*Image.new("RGB", size_px, fill).split(), mask)))
+        return np.asarray(base).copy()
+    # Gradient measured on the owner's reference reel (2026-12-04): each accent phrase is the full colour at
+    # its left and right ends and almost white through the middle, like a sheen across the word; the lower edge of
+    # the letters is a touch more saturated than the top. White type is white with only a faint grey at the bottom.
+    ys = np.clip((np.arange(size_px[1], dtype=np.float32) - pad) / max(bottom - top, 1), 0, 1)[:, None]
+    xs = np.clip((np.arange(size_px[0], dtype=np.float32) - pad) / max(right - left, 1), 0, 1)[None, :]
+    colour = np.asarray(fill, np.float32)
+    if min(fill) > 225:                                   # white type: white -> faint cool grey, straight down
+        u = (np.clip((ys - 0.45) / 0.55, 0, 1) + xs * 0)[..., None]
+        rgb = np.array((255, 255, 255), np.float32) * (1 - u) + np.array((212, 219, 232), np.float32) * u
+    else:                                                 # coloured type: colour -> near white -> colour, left to right
+        sheen = np.clip(np.cos((xs - 0.5) * math.pi), 0, 1) ** 1.5       # 1 in the middle of the word, 0 at both ends
+        sheen = (sheen * (1.0 - 0.28 * ys))[..., None]    # a little less sheen towards the bottom of the letters
+        pale = colour + (255 - colour) * 0.84
+        rgb = colour * (1 - sheen) + pale * sheen
+    face_img = Image.fromarray(np.dstack([rgb.astype(np.uint8), np.asarray(mask)]), "RGBA")
+    base.alpha_composite(face_img)
     return np.asarray(base).copy()
 
 
@@ -277,19 +306,31 @@ class Track:
     def __init__(self):
         self.head = self.chest = None
         self.size, self.people = 120.0, 1
+        self.raw = None             # last unsmoothed head position of the person being followed
+        self.lost = 0               # frames since that person was last found
+
+    HOLD = 20                       # frames the type waits in place for a lost speaker before picking a new one
 
     def update(self, frame: np.ndarray) -> None:
+        """Find the speaker in this frame and ease the tracked points towards them.
+
+        One person is followed for the whole shot: the biggest at the start, and after that whoever is nearest
+        to where that person was last seen. Without this, a mover walking through frame (or the speaker's pose
+        flickering in and out) pulled the type across the picture in a few frames. When the speaker is not
+        found, the type holds still for HOLD frames, then the biggest person is picked up again.
+        """
         if Track.pose_model is None:
             from ultralytics import YOLO
             Track.pose_model = YOLO(str(WORK / "models" / "yolo11m-pose.pt"))
         result = Track.pose_model.predict(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR), imgsz=640, conf=0.3, device="mps", verbose=False)[0]
         if result.keypoints is None or len(result.boxes) == 0:
+            self.lost += 1
             return
         boxes = result.boxes.xyxy.cpu().numpy()
         points = result.keypoints.data.cpu().numpy()
         areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
-        heads, chests, sizes = [], [], []
-        for i in np.where(areas > areas.max() * 0.45)[0]:           # the speaker(s); small background people are ignored
+        found = []                                                  # (head, chest, size, area) per person
+        for i in range(len(boxes)):
             k, box = points[i], boxes[i]
             face = k[:5][k[:5, 2] > 0.4]
             width = box[2] - box[0]
@@ -305,20 +346,27 @@ class Track:
                     drop = (hips[:, 1].mean() - shoulders[:, 1].mean()) * 0.78
                 else:
                     drop = max(span, size * 1.6) * 1.15
-                chests.append((shoulders[:, 0].mean(), shoulders[:, 1].mean() + drop))
+                chest = (shoulders[:, 0].mean(), shoulders[:, 1].mean() + drop)
             else:
                 size = width * 0.3
-                chests.append((hx, hy + size * 3.4))
-            heads.append((hx, hy))
-            sizes.append(size)
-        self.people = len(heads)
-        target_head, target_chest = np.mean(heads, axis=0), np.mean(chests, axis=0)
-        if self.head is None:
-            self.head, self.chest, self.size = target_head, target_chest, float(np.mean(sizes))
+                chest = (hx, hy + size * 3.4)
+            found.append((np.array((hx, hy), np.float32), np.array(chest, np.float32), float(size), float(areas[i])))
+        self.people = int((areas > areas.max() * 0.45).sum())      # used to keep two-person shots from cropping tight
+        if self.raw is None or self.lost >= Track.HOLD:
+            pick = max(found, key=lambda f: f[3])                   # start of a shot, or the speaker has been gone a while
         else:
-            self.head = self.head + (target_head - self.head) * 0.22
-            self.chest = self.chest + (target_chest - self.chest) * 0.22
-            self.size += (float(np.mean(sizes)) - self.size) * 0.15
+            pick = min(found, key=lambda f: float(np.hypot(*(f[0] - self.raw))))
+            reach = max(self.size * 2.2, 150) * (1 + 0.15 * self.lost)       # how far the same person can have moved
+            if float(np.hypot(*(pick[0] - self.raw))) > reach or pick[3] < areas.max() * 0.2:
+                self.lost += 1                                      # that is somebody else: hold still
+                return
+        self.raw, self.lost = pick[0], 0
+        if self.head is None:
+            self.head, self.chest, self.size = pick[0].copy(), pick[1].copy(), pick[2]
+        else:
+            self.head = self.head + (pick[0] - self.head) * 0.22
+            self.chest = self.chest + (pick[1] - self.chest) * 0.22
+            self.size += (pick[2] - self.size) * 0.15
 
     @staticmethod
     def mask(frame: np.ndarray) -> np.ndarray:
@@ -359,6 +407,10 @@ def logo_sprite(path: str, width: int) -> np.ndarray:
     out.putalpha(shadow.filter(ImageFilter.GaussianBlur(12)).point(lambda v: int(v * 0.55)))
     out.alpha_composite(image, (pad, pad))
     return np.asarray(out).copy()
+
+
+if "fixes" in _PROJECT:               # "fixes": {heard: shown} replaces the bundled landscaping corrections for this shoot
+    FIXES = dict(_PROJECT["fixes"])
 
 
 def clusters(reel: dict, timeline: Timeline, brand_out: list | None = None) -> list[dict]:
@@ -427,6 +479,7 @@ def clusters(reel: dict, timeline: Timeline, brand_out: list | None = None) -> l
     if current:
         groups.append(current)
     palette = reel["palette"]
+    halo = reel.get("glow", {})          # {colour: glow colour}: e.g. royal blue blooms in a lighter royal so it reads on a blue shirt
     result, turn = [], 0
     for n, group in enumerate(groups):
         head = any(w["key"] for w in group)
@@ -443,13 +496,13 @@ def clusters(reel: dict, timeline: Timeline, brand_out: list | None = None) -> l
                 turn += 1
                 face = SERIF if serif else SANS
                 size = fit_size(text, face, 840, 270 if serif else 232)
-                item = dict(word, text=text, face=face, size=size, color=color, glow=color)
+                item = dict(word, text=text, face=face, size=size, color=color, glow=halo.get(color, color))
             elif small:
                 item = dict(word, face=SMALL, size=64 if head else 52, color=WHITE, glow=None)
             elif head:
                 item = dict(word, face=SANS, size=fit_size(word["text"], SANS, 760, 112), color=WHITE, glow=None)
             elif word is star:
-                item = dict(word, face=SANS, size=fit_size(word["text"], SANS, 700, 120), color=palette[0], glow=palette[0])
+                item = dict(word, face=SANS, size=fit_size(word["text"], SANS, 700, 120), color=palette[0], glow=halo.get(palette[0], palette[0]))
             else:
                 item = dict(word, face=SANS, size=fit_size(word["text"], SANS, 700, 84), color=WHITE, glow=None)
             if small and lines and lines[-1][0]["face"] == SMALL and len(lines[-1]) < 3:
@@ -523,7 +576,10 @@ def draw_card(frame: np.ndarray, card: dict, t: float, accent: tuple) -> None:
             blit(frame, person_sprite(accent if lit else (150, 158, 170)), W / 2 + (i - (n - 1) / 2) * 140, cy, opacity,
                  1.0 + (0.25 * max(0.0, 1 - (age - 0.15 - i * 0.13) / 0.15) if lit else 0.0))
     elif kind == "cta":                                     # website line only (owner removed the "free quote" call-outs)
-        blit(frame, text_sprite("canopylandsolutions.com", SANS, 70, WHITE), W / 2, cy + 14 + (1 - p_in) * 40, opacity)
+        site = card.get("text") or _PROJECT.get("website", "canopylandsolutions.com")
+        blit(frame, text_sprite(site, SANS, fit_size(site, SANS, 900, 70), WHITE), W / 2, cy + 14 + (1 - p_in) * 40, opacity)
+        if card.get("sub"):                                 # optional second line above the website, e.g. the phone number
+            blit(frame, text_sprite(card["sub"], SANS, 96, accent, accent, 9), W / 2, cy - 78 + (1 - p_in) * 40, opacity)
         width = int(860 * ease_out((age - 0.25) / 0.45))
         if width > 4:
             blit(frame, np.full((8, width, 4), (*accent, 255), np.uint8), W / 2 - 430 + width / 2, cy + 70, opacity)
@@ -685,7 +741,9 @@ def resolve(reel: dict, timeline: Timeline) -> dict:
     shots = []
     if "shots" in reel:                                     # explicit picture list (music video): (mic, second, clip, clip_in)
         for mic, second, clip, clip_in, *level in reel["shots"]:    # optional 5th value: face-crop level for that shot
-            shots.append(dict(start=timeline.out(mic, second), clip=clip, clip_in=clip_in, level=level[0] if level else None, cut=True))
+            plain = bool(level) and level[0] == "b"            # "b": montage footage (no speaker to track, captions centred)
+            shots.append(dict(start=timeline.out(mic, second), clip=clip, clip_in=clip_in, level=None if plain else (level[0] if level else None),
+                              cut=True, plain=plain))
     else:                                                   # picture follows the voice: one shot per kept range
         previous, turn = None, 0
         for (mic, a, b), start in zip(timeline.ranges, timeline.starts):
@@ -711,6 +769,9 @@ def resolve(reel: dict, timeline: Timeline) -> dict:
     return dict(shots=shots, broll=broll, cards=cards, clusters=clusters(reel, timeline, brand), brand=brand)
 
 
+GLIDE = 30.0        # px per frame: the fastest a caption stack may travel between two frames of the same shot
+
+
 def picture(name: str, reel: dict, timeline: Timeline, plan: dict, out_path: Path, draft: bool) -> None:
     """Render the reel's picture to a silent H.264 file (and a contact sheet in work/<name>_sheet.jpg)."""
     accent = reel["palette"][0]
@@ -721,6 +782,7 @@ def picture(name: str, reel: dict, timeline: Timeline, plan: dict, out_path: Pat
                                 "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", str(out_path)],
                                stdin=subprocess.PIPE)
     samples, b_reader, b_active, b_last = [], None, None, None
+    moves = []                      # (second, stack start, x, y, moved-on-a-cut) per frame, for jumps.py
     track, cam = Track(), np.array([W / 2, H * 0.42])
     for shot in plan["shots"]:
         first, last = int(round(shot["start"] * FPS)), min(int(round(shot["end"] * FPS)), total)
@@ -750,6 +812,11 @@ def picture(name: str, reel: dict, timeline: Timeline, plan: dict, out_path: Pat
                 b_last = np.frombuffer(raw, np.uint8).reshape(H, W, 3) if len(raw) == W * H * 3 else b_last
                 frame = zoomed(b_last if b_last is not None else base, 1.03 + 0.02 * (t - b["start"]), W / 2, H / 2)
                 frame = whip(frame, t - b["start"])
+            elif shot.get("plain"):                         # montage shot: slow push-in, whip on the cut, nothing tracked
+                track = Track()
+                frame = zoomed(base, 1.03 + 0.012 * age, W / 2, H / 2)
+                if shot["start"] > 0.05:
+                    frame = whip(frame, age)
             else:
                 if fresh:                                   # every cut starts tracking afresh so nothing glides in
                     track = Track()
@@ -780,9 +847,15 @@ def picture(name: str, reel: dict, timeline: Timeline, plan: dict, out_path: Pat
             if any(e["start"] - 0.04 <= t < e["end"] for e in plan["brand"]):
                 cluster = None                              # the logo stands alone: no caption words under it
             if cluster is not None:
-                on_person = b is None and track.head is not None
+                on_person = b is None and track.head is not None and not shot.get("plain")
+                # A stack rides on the speaker only if they are in view when it appears (found within the last few
+                # frames). Otherwise it takes the fixed centre spot for its whole life: riding on the place where a
+                # speaker used to be, then sweeping over when they walk back in, read as the type "snapping around".
+                riding = cluster["riding"] if "pos" in cluster else (on_person and track.lost < 5)
+                on_person = on_person and riding
                 half = min(cluster["width"] / 2, W / 2 - 4)             # the whole stack stays on screen
                 block = sum(max(w["size"] for w in line) * 0.86 for line in cluster["lines"])
+                m = None
                 if cluster["head"] and on_person:           # glued behind the head, like the cowboy reference
                     cx = min(max(head[0], half), W - half)
                     base_y = head[1] - head_size * 0.8
@@ -799,26 +872,70 @@ def picture(name: str, reel: dict, timeline: Timeline, plan: dict, out_path: Pat
                             cluster["lift"] = (good[0] if good else min(options))[1]
                             cluster["front"] = not good and min(options)[0] > 0.45      # no clear spot: keep it readable in front
                     cy = min(max(base_y - cluster["lift"] * block, 250 + block / 2), 1150)
-                    canvas = frame.copy()
-                    draw_cluster(canvas, cluster, t, cx, cy)
-                    frame = canvas if (m is None or cluster["front"]) else (canvas * (1 - m[..., None]) + frame * m[..., None]).astype(np.uint8)
+                    if cluster["front"]:                    # tight close-up, no room behind the head: ride at the waist, never over the face
+                        cy = min(max(chest[1], 760), 1440)
+                    target = (cx, cy)
                 elif cluster["head"]:
-                    draw_cluster(frame, cluster, t, W / 2, 640)
-                elif on_person:                             # riding on the chest
-                    draw_cluster(frame, cluster, t, min(max(chest[0], half), W - half), min(max(chest[1], 760), 1440))
+                    target = (W / 2, 640)
+                elif on_person:                             # riding at the waist
+                    target = (min(max(chest[0], half), W - half), min(max(chest[1], 760), 1440))
                 else:
-                    draw_cluster(frame, cluster, t, W / 2, 1260)
+                    target = (W / 2, 1260)
+                # One anchor per stack, so type never jumps while it is on screen (owner, 2026-12-04: captions were
+                # "snapping to places"). A stack that starts on the speaker follows them with an extra ease and
+                # stays where it is while a cutaway covers them; a stack that starts over a cutaway stays in its
+                # fixed spot even after the speaker is back. It only moves at once on a picture cut.
+                on_cut = False
+                if "pos" not in cluster:
+                    cluster["pos"], cluster["riding"], cluster["shot"] = np.array(target, np.float32), riding, id(shot)
+                    on_cut = True
+                elif cluster["riding"] and on_person:
+                    if cluster["shot"] != id(shot) or cluster.get("away"):          # the picture just cut: move with it
+                        cluster["pos"], on_cut = np.array(target, np.float32), True
+                    else:
+                        move = (np.array(target, np.float32) - cluster["pos"]) * 0.30
+                        reach = float(np.hypot(*move))
+                        cluster["pos"] += move * min(1.0, GLIDE / reach) if reach > 0 else 0      # never faster than GLIDE px a frame
+                    cluster["shot"] = id(shot)
+                cluster["away"] = cluster["riding"] and not on_person
+                px, py = float(cluster["pos"][0]), float(cluster["pos"][1])
+                moves.append((round(t, 3), round(cluster["start"], 3), round(px, 1), round(py, 1), on_cut))
+                if m is not None and cluster["riding"] and not cluster["front"]:
+                    # behind the head, but never swallowed by it: if the speaker moves in front of the stack after it
+                    # was placed (more than 40 % hidden), the stack comes forward over five frames and stays there
+                    covered = float(m[max(int(py - block / 2), 0):int(py + block / 2), max(int(px - half), 0):int(px + half)].mean())
+                    if covered > 0.40:
+                        cluster["forward"] = True
+                    show = cluster["show"] = min(cluster.get("show", 0.0) + (1 / 5 if cluster.get("forward") else 0.0), 1.0)
+                    canvas = frame.copy()
+                    draw_cluster(canvas, cluster, t, px, py)
+                    hide = m[..., None] * (1 - show)
+                    frame = (canvas * (1 - hide) + frame * hide).astype(np.uint8)
+                else:
+                    draw_cluster(frame, cluster, t, px, py)
             for event in plan["brand"]:                    # brand name spoken: logo pops in at the caption position
                 if event["start"] - 0.04 <= t < event["end"]:
                     sprite = logo_sprite(BRAND["logo"], BRAND.get("width", 440))
                     age_b = t - event["start"] + 0.04
-                    if b is None and track.head is not None:
+                    live = b is None and track.head is not None and not shot.get("plain")
+                    riding = event["riding"] if "pos" in event else (live and track.lost < 5)
+                    if live and riding:
                         half_b = sprite.shape[1] / 2
                         # kept clear of the website line when the end card is up
                         low = 1120 if any(c["kind"] == "cta" and c["start"] <= t < c["end"] for c in plan["cards"]) else 1380
-                        spot = (min(max(chest[0], half_b), W - half_b), min(max(chest[1] - 40, 700), low))
+                        target = np.array((min(max(chest[0], half_b), W - half_b), min(max(chest[1] - 40, 700), low)), np.float32)
                     else:
-                        spot = (W / 2, 1200)
+                        target = np.array((W / 2, 1200), np.float32)
+                    if "pos" not in event:                  # the logo is anchored like a caption stack (see above)
+                        event["pos"], event["riding"], event["shot"] = target, riding, id(shot)
+                    elif riding and live:
+                        move = (target - event["pos"]) * 0.30
+                        reach = float(np.hypot(*move))
+                        cut_now = event["shot"] != id(shot) or event.get("away")
+                        event["pos"] = target if cut_now else event["pos"] + (move * min(1.0, GLIDE / reach) if reach > 0 else 0)
+                        event["shot"] = id(shot)
+                    event["away"] = riding and not live
+                    spot = (float(event["pos"][0]), float(event["pos"][1]))
                     blit(frame, sprite, spot[0], spot[1], min(age_b / 0.08, 1.0) * min(max((event["end"] - t) / 0.1, 0.0), 1.0),
                          0.6 + 0.4 * back_out(age_b / 0.18))
             for card in plan["cards"]:
@@ -834,6 +951,7 @@ def picture(name: str, reel: dict, timeline: Timeline, plan: dict, out_path: Pat
         source.kill()
     encoder.stdin.close()
     encoder.wait()
+    (WORK / f"{name}_moves.json").write_text(json.dumps(moves))
     columns = 16
     rows = [np.hstack(samples[i:i + columns] + [np.zeros_like(samples[0])] * (columns - len(samples[i:i + columns])))
             for i in range(0, len(samples), columns)]
@@ -896,11 +1014,20 @@ def sound(name: str, reel: dict, timeline: Timeline, plan: dict, out_path: Path)
     else:
         fade = int(0.006 * RATE)
         ramp, parts = np.linspace(0, 1, fade, dtype=np.float32), []
-        for (mic, a, b), shot in zip(timeline.ranges, plan["shots"]):
+        mic_gain = {}
+        for mic in {m for m, _, _ in timeline.ranges}:      # each recording's speech level (90th percentile of 10 ms blocks) -> -24 dBFS
+            joined = np.concatenate([load_audio(mic_file(m), a, b - a) for m, a, b in timeline.ranges if m == mic])
+            blocks = joined[:len(joined) // 480 * 480].reshape(-1, 480)
+            speech = float(np.percentile(np.sqrt((blocks ** 2).mean(axis=1)), 90)) or 1.0
+            mic_gain[mic] = min(10 ** (-24 / 20) / speech, 8.0) * reel.get("mic_gain", {}).get(mic, 1.0)
+        # every voice range is joined; a reel with explicit `shots` has a different number of shots than ranges, so the
+        # two lists are only paired (for the camera-sound blend) when the picture follows the voice one to one
+        paired = plan["shots"] if len(plan["shots"]) == len(timeline.ranges) else [None] * len(timeline.ranges)
+        for (mic, a, b), shot in zip(timeline.ranges, paired):
             n = int(round((b - a) * RATE))
             chunk = load_audio(mic_file(mic), a, b - a)[:n]
-            chunk = np.pad(chunk, (0, n - len(chunk)))
-            if reel.get("cam_mix"):                         # people without a lav: blend in the camera's own sound
+            chunk = np.pad(chunk, (0, n - len(chunk))) * mic_gain[mic]
+            if reel.get("cam_mix") and shot is not None:                         # people without a lav: blend in the camera's own sound
                 cam = load_audio(SOURCE / "video" / f"{shot['clip']}.MP4", shot["clip_in"], b - a)[:n]
                 chunk[:len(cam)] += cam * reel["cam_mix"]
             chunk[:fade] *= ramp
@@ -915,6 +1042,7 @@ def sound(name: str, reel: dict, timeline: Timeline, plan: dict, out_path: Path)
         mix = np.repeat(np.pad(voice, (0, length - len(voice)))[:, None], 2, axis=1)
     cues = [(b["start"] - 0.05, "whoosh") for b in plan["broll"]]
     cues += [(s["start"] - 0.05, "whoosh") for s in plan["shots"][1:] if s["cut"] and (reel.get("whip_cuts", False) or s.get("tail"))]
+    cues += [(s["start"] - 0.05, "whoosh") for s in plan["shots"][1::2] if s.get("plain")]      # every other montage cut, so it never machine-guns
     cues += [(c["start"], "pop") for c in plan["clusters"] if c["head"]]
     cues += [(e["start"], "pop") for e in plan.get("brand", [])]          # one soft tick as each big word lands
     for card in plan["cards"]:

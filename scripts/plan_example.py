@@ -11,6 +11,10 @@ like the script. Keys of a reel:
     breaks    words after which a caption stack must end (used for sung lyrics)
     cards     plain-type extras: question, stars, icons, stamp, label, cta (name plates and "free quote" lines removed by the owner)
     music     (NCS track, start second or None = where it kicks in)
+    glow      {colour: glow colour} for type that rides on clothing of its own colour (default: the word's colour)
+    mic_gain  {mic: factor} to trim one recording after the automatic levelling
+    shots     explicit picture list; a fifth value "b" marks montage footage (no tracking, captions centred)
+The end card (kind="cta") shows project.json "website" (or its own text=...) and an optional sub="..." line above.
 """
 from edit import R, at
 

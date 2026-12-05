@@ -73,5 +73,10 @@
   "say": "canopy land solutions",
   "logo": "~/path/to/logo.png",
   "width": 440
- }
+ },
+ "website": "example.com",
+ "fixes": {
+  "heard": "shown"
+ },
+ "gradient": true
 }
